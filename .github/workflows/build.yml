@@ -146,6 +146,7 @@ jobs:
           # Disclose and separately enumerate additions, never call these absent.
           known = {
               'android.permission.REQUEST_DELETE_PACKAGES': 'installed_apps Android library manifest',
+              'moe.shizuku.manager.permission.API_V23': 'dev.rikka.shizuku:provider:13.1.0 published AAR manifest',
               'com.privateagent.private_agent.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION': 'AndroidX Core signature-protected receiver compatibility permission',
           }
           extras = compiled - declared
