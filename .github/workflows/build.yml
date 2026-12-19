@@ -173,7 +173,10 @@ jobs:
                   continue
               assert stack, line
               name, value = m[1], m[2].strip()
-              if ':' in name:
+              if name.startswith(('http://', 'https://')):
+                  uri, local = name.rsplit(':', 1)
+                  name = '{'+uri+'}'+local
+              elif ':' in name:
                   prefix, local = name.split(':', 1)
                   name = '{'+ns[prefix]+'}'+local
               q = re.match(r'"(?:\\.|[^"\\])*"', value)
@@ -183,6 +186,8 @@ jobs:
               elif number:
                   kind, n = int(number[1], 16), int(number[2], 16)
                   value = ('true' if n else 'false') if kind == 0x12 else str(n)
+              elif re.fullmatch(r'0x[0-9a-fA-F]+', value):
+                  value = str(int(value, 16))
               stack[-1][1].set(name, value)
           assert root is not None and root.tag == 'manifest'
           ET.ElementTree(root).write(audit/'merged-manifest.xml', encoding='utf-8', xml_declaration=True)
@@ -192,7 +197,7 @@ jobs:
           assert root.find('application').get(android+'debuggable', 'false') == 'false'
           badging = (audit/'apk-badging.txt').read_text()
           assert "package: name='"+app_id+"'" in badging
-          assert "sdkVersion:'26'" in badging
+          assert re.search(r"(?:^|\n)(?:minSdkVersion|sdkVersion):'26'", badging)
           assert 'application-debuggable' not in badging
           perms = sorted(e.attrib[android+'name'] for e in root if e.tag.startswith('uses-permission'))
           listed = re.findall(r"uses-permission(?:-[^: ]+)?: name='([^']+)'", (audit/'aapt2-permissions.txt').read_text())
