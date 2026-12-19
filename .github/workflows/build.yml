@@ -1,0 +1,208 @@
+name: Verified JarvisAI Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jarvis-verified-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AUDITED_COMMIT: c1f5fb51e1752db9e0465c05afcf2690986f742b
+  FLUTTER_VERSION: 3.44.2
+  ANDROID_BUILD_TOOLS: 36.0.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout audited repository history
+        uses: actions/checkout@v4
+        with:
+          repository: hellonenermy1/JarvisAI
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Integrity gate - only this workflow may differ
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hellonenermy1/JarvisAI
+          git merge-base --is-ancestor "$AUDITED_COMMIT" HEAD
+          git diff --exit-code "$AUDITED_COMMIT" HEAD -- . ':!.github/workflows/build.yml'
+          git diff --exit-code "$AUDITED_COMMIT" -- . ':!.github/workflows/build.yml'
+          # Permit workflow-only follow-up commits; reject app edits even if reverted.
+          for revision in $(git rev-list "$AUDITED_COMMIT"..HEAD); do
+            if git diff-tree --no-commit-id --name-only -r "$revision" -- . ':!.github/workflows/build.yml' | grep -q .; then
+              echo "::error::An intervening commit changed files outside build.yml: $revision"
+              exit 1
+            fi
+          done
+          test -z "$(git status --porcelain --untracked-files=no)"
+          mkdir -p "$RUNNER_TEMP/jarvis-audit"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          baseline = os.environ['AUDITED_COMMIT']
+          files = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', baseline]).decode().split('\0')[:-1]
+          assert len(files) == 140, f'Unexpected audited file count: {len(files)}'
+          hashes = {}
+          for name in files:
+              original = subprocess.check_output(['git', 'show', f'{baseline}:{name}'])
+              current = pathlib.Path(name).read_bytes()
+              assert current == original, f'Audited bytes changed: {name}'
+              hashes[name] = hashlib.sha256(current).hexdigest()
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'jarvis-audit', 'source-sha256.json').write_text(json.dumps(hashes, indent=2))
+          print(f'PASS: all {len(files)} original file SHA-256 hashes match {baseline}')
+          PY
+          git rev-parse HEAD
+
+      - name: Set up Temurin Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install matching SDK components
+        run: |
+          set -euo pipefail
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;28.2.13676358"
+          java -version
+
+      - name: Set up compatible Flutter stable release
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.44.2'
+          cache: true
+
+      - name: Verify SDK and locked dependencies
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter --version --machine > "$RUNNER_TEMP/jarvis-audit/flutter-version.json"
+          python3 - <<'PY'
+          import json, os, pathlib
+          v = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'jarvis-audit', 'flutter-version.json').read_text())
+          assert v['frameworkVersion'] == '3.44.2', v
+          assert v['frameworkRevision'] == 'c9a6c484230f8b5e408ec57be1ef71dee1e77020', v
+          assert v['dartSdkVersion'].split()[0] == '3.12.2', v
+          PY
+          flutter pub get --enforce-lockfile
+          git diff --exit-code "$AUDITED_COMMIT" -- . ':!.github/workflows/build.yml'
+
+      - name: Static verification - no ignored analyzer failures
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build universal release APK
+        run: flutter build apk --release
+
+      - name: Post-build APK identity, permissions, signature and checksums
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          test -s "$APK"
+          sha256sum "$APK" > app-release.apk.sha256
+          cat app-release.apk.sha256
+          stat --printf='APK size: %s bytes\n' "$APK"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          APKANALYZER="$(command -v apkanalyzer || true)"
+          if [[ -z "$APKANALYZER" ]]; then
+            APKANALYZER="$(find "$SDK_ROOT/cmdline-tools" -type f -path '*/bin/apkanalyzer' | sort -V | tail -n 1)"
+          fi
+          test -x "$APKANALYZER"
+          APKSIGNER="$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
+          APP_ID="$($APKANALYZER manifest application-id "$APK")"
+          printf 'Final applicationId: %s\n' "$APP_ID"
+          test "$APP_ID" = com.privateagent.private_agent
+          test "$($APKANALYZER manifest min-sdk "$APK")" = 26
+          test "$($APKANALYZER manifest debuggable "$APK")" = false
+          "$APKANALYZER" manifest print "$APK" | tee "$RUNNER_TEMP/jarvis-audit/merged-manifest.xml"
+          "$APKANALYZER" manifest permissions "$APK" | tee "$RUNNER_TEMP/jarvis-audit/merged-permissions.txt"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/jarvis-audit/signature.txt"
+          # Existing Gradle deliberately signs release with a debug certificate.
+          # Signature validity is NOT production signing or a malware clearance.
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, xml.etree.ElementTree as ET, zipfile
+          audit = pathlib.Path(os.environ['RUNNER_TEMP'], 'jarvis-audit')
+          ns = '{http://schemas.android.com/apk/res/android}'
+          def permissions(root):
+              return {e.attrib[ns+'name'] for e in root if e.tag.startswith('uses-permission')}
+          declared = permissions(ET.parse('android/app/src/main/AndroidManifest.xml').getroot())
+          compiled = permissions(ET.parse(audit/'merged-manifest.xml').getroot())
+          # Disclose and separately enumerate additions, never call these absent.
+          known = {
+              'android.permission.REQUEST_DELETE_PACKAGES': 'installed_apps Android library manifest',
+              'com.privateagent.private_agent.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION': 'AndroidX Core signature-protected receiver compatibility permission',
+          }
+          extras = compiled - declared
+          missing = declared - compiled
+          print('SOURCE PERMISSIONS:', *sorted(declared), sep='\n  ')
+          print('FINAL PERMISSIONS:', *sorted(compiled), sep='\n  ')
+          print('DEPENDENCY ADDITIONS:', *[f'{p}: {known.get(p, "UNEXPLAINED")}' for p in sorted(extras)], sep='\n  ')
+          print('SOURCE DECLARATIONS ABSENT AFTER MERGE:', *sorted(missing), sep='\n  ')
+          assert not extras - set(known), 'Unexplained merged permission additions; inspect merger report, do not change app code'
+          if 'com.privateagent.private_agent.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION' in extras:
+              root = ET.parse(audit/'merged-manifest.xml').getroot()
+              decl = next(e for e in root.findall('permission') if e.get(ns+'name') == 'com.privateagent.private_agent.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION')
+              assert decl.get(ns+'protectionLevel') in ('signature', '0x2', '2'), decl.attrib
+          hashes = json.loads((audit/'source-sha256.json').read_text())
+          for name, digest in hashes.items():
+              assert hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest() == digest, f'Build mutated original file: {name}'
+          subprocess.run(['git', 'diff', '--exit-code', os.environ['AUDITED_COMMIT'], '--', '.', ':!.github/workflows/build.yml'], check=True)
+          apk = pathlib.Path('build/app/outputs/flutter-apk/app-release.apk')
+          with zipfile.ZipFile(apk) as z:
+              assert z.testzip() is None, 'APK ZIP is corrupt'
+              for abi in ('armeabi-v7a', 'arm64-v8a', 'x86_64'):
+                  for library in ('libapp.so', 'libflutter.so'):
+                      assert f'lib/{abi}/{library}' in z.namelist(), f'Missing universal APK library: {abi}/{library}'
+              assets = [pathlib.Path('assets/icon/genie_logo.png')] + [p for p in pathlib.Path('assets/images').rglob('*') if p.is_file()]
+              for p in assets:
+                  assert z.read('assets/flutter_assets/'+p.as_posix()) == p.read_bytes(), f'Missing/changed declared asset: {p}'
+          print('PASS: original source hashes, universal ABIs, and declared image assets verified')
+          print('APK SHA-256:', hashlib.sha256(apk.read_bytes()).hexdigest())
+          print('APK BYTES:', apk.stat().st_size)
+          PY
+          sha256sum --check app-release.apk.sha256
+          {
+            echo '### Verified build identity (not a security clearance)'
+            echo "Source: $AUDITED_COMMIT; workflow commit: $GITHUB_SHA"
+            echo "applicationId: $APP_ID; minimum SDK: 26"
+            echo "APK bytes: $(stat --printf='%s' "$APK")"
+            echo '```text'
+            cat app-release.apk.sha256
+            cat "$RUNNER_TEMP/jarvis-audit/signature.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified APK and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: JarvisAI-Verified-Release
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            app-release.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload inspection evidence and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JarvisAI-Build-Inspection
+          path: |
+            ${{ runner.temp }}/jarvis-audit/
+            build/app/outputs/logs/manifest-merger-release-report.txt
+          if-no-files-found: warn
+          retention-days: 30
