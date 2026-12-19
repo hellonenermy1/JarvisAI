@@ -126,13 +126,87 @@ jobs:
           fi
           test -x "$APKANALYZER"
           APKSIGNER="$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
-          APP_ID="$($APKANALYZER manifest application-id "$APK")"
+          # Android's analyzer currently fails when serializing a literal ampersand.
+          # Never modify/repack the APK to accommodate an inspection-tool bug.
+          if "$APKANALYZER" manifest application-id "$APK" > "$RUNNER_TEMP/jarvis-audit/application-id.txt" 2> "$RUNNER_TEMP/jarvis-audit/apkanalyzer-error.txt"; then
+            "$APKANALYZER" manifest print "$APK" > "$RUNNER_TEMP/jarvis-audit/merged-manifest.xml"
+            "$APKANALYZER" manifest permissions "$APK" > "$RUNNER_TEMP/jarvis-audit/merged-permissions.txt"
+            test "$($APKANALYZER manifest min-sdk "$APK")" = 26
+            test "$($APKANALYZER manifest debuggable "$APK")" = false
+            echo apkanalyzer > "$RUNNER_TEMP/jarvis-audit/inspection-tool.txt"
+          else
+            cat "$RUNNER_TEMP/jarvis-audit/apkanalyzer-error.txt"
+            grep -q "entity name must immediately follow" "$RUNNER_TEMP/jarvis-audit/apkanalyzer-error.txt"
+            echo '::warning::Known apkanalyzer XML ampersand failure; using SDK aapt2 on the identical APK.'
+            "$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | tee "$RUNNER_TEMP/jarvis-audit/compiled-manifest-tree.txt"
+            "$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS/aapt2" dump badging "$APK" | tee "$RUNNER_TEMP/jarvis-audit/apk-badging.txt"
+            "$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS/aapt2" dump permissions "$APK" | tee "$RUNNER_TEMP/jarvis-audit/aapt2-permissions.txt"
+            python3 - <<'PY_AAPT'
+          import json, os, pathlib, re, xml.etree.ElementTree as ET
+          audit = pathlib.Path(os.environ['RUNNER_TEMP'], 'jarvis-audit')
+          # Reconstruct an escaped XML inspection report from Google's binary-XML
+          # tree dump. This writes only a report, never the APK or app sources.
+          ns = {'android': 'http://schemas.android.com/apk/res/android'}
+          ET.register_namespace('android', ns['android'])
+          root = None
+          stack = []
+          for line in (audit/'compiled-manifest-tree.txt').read_text().splitlines():
+              m = re.match(r'^(\s*)N: ([^=]+)=(\S+)', line)
+              if m:
+                  ns[m[2]] = m[3]
+                  continue
+              m = re.match(r'^(\s*)E: (\S+)', line)
+              if m:
+                  indent, tag = len(m[1]), m[2]
+                  while stack and stack[-1][0] >= indent:
+                      stack.pop()
+                  element = ET.Element(tag)
+                  if stack:
+                      stack[-1][1].append(element)
+                  else:
+                      assert root is None, 'Multiple manifest roots'
+                      root = element
+                  stack.append((indent, element))
+                  continue
+              m = re.match(r'^\s*A: ([^\s(=]+)(?:\([^)]*\))?=(.*)$', line)
+              if not m:
+                  continue
+              assert stack, line
+              name, value = m[1], m[2].strip()
+              if ':' in name:
+                  prefix, local = name.split(':', 1)
+                  name = '{'+ns[prefix]+'}'+local
+              q = re.match(r'"(?:\\.|[^"\\])*"', value)
+              number = re.match(r'\(type 0x([0-9a-fA-F]+)\)\s*(0x[0-9a-fA-F]+)', value)
+              if q:
+                  value = json.loads(q[0])
+              elif number:
+                  kind, n = int(number[1], 16), int(number[2], 16)
+                  value = ('true' if n else 'false') if kind == 0x12 else str(n)
+              stack[-1][1].set(name, value)
+          assert root is not None and root.tag == 'manifest'
+          ET.ElementTree(root).write(audit/'merged-manifest.xml', encoding='utf-8', xml_declaration=True)
+          app_id = root.attrib['package']
+          android = '{'+ns['android']+'}'
+          assert root.find('uses-sdk').get(android+'minSdkVersion') == '26'
+          assert root.find('application').get(android+'debuggable', 'false') == 'false'
+          badging = (audit/'apk-badging.txt').read_text()
+          assert "package: name='"+app_id+"'" in badging
+          assert "sdkVersion:'26'" in badging
+          assert 'application-debuggable' not in badging
+          perms = sorted(e.attrib[android+'name'] for e in root if e.tag.startswith('uses-permission'))
+          listed = re.findall(r"uses-permission(?:-[^: ]+)?: name='([^']+)'", (audit/'aapt2-permissions.txt').read_text())
+          assert listed and set(listed) == set(perms), 'SDK tree and SDK permission listing disagree'
+          (audit/'application-id.txt').write_text(app_id+'\n')
+          (audit/'merged-permissions.txt').write_text('\n'.join(perms)+'\n')
+          (audit/'inspection-tool.txt').write_text('aapt2 fallback: apkanalyzer XML ampersand bug\n')
+          PY_AAPT
+          fi
+          APP_ID="$(cat "$RUNNER_TEMP/jarvis-audit/application-id.txt")"
           printf 'Final applicationId: %s\n' "$APP_ID"
           test "$APP_ID" = com.privateagent.private_agent
-          test "$($APKANALYZER manifest min-sdk "$APK")" = 26
-          test "$($APKANALYZER manifest debuggable "$APK")" = false
-          "$APKANALYZER" manifest print "$APK" | tee "$RUNNER_TEMP/jarvis-audit/merged-manifest.xml"
-          "$APKANALYZER" manifest permissions "$APK" | tee "$RUNNER_TEMP/jarvis-audit/merged-permissions.txt"
+          cat "$RUNNER_TEMP/jarvis-audit/merged-manifest.xml"
+          cat "$RUNNER_TEMP/jarvis-audit/merged-permissions.txt"
           "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/jarvis-audit/signature.txt"
           # Existing Gradle deliberately signs release with a debug certificate.
           # Signature validity is NOT production signing or a malware clearance.
